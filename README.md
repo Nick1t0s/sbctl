@@ -49,8 +49,10 @@ sbctl logs
 sbctl-wofi
 ```
 
-## Hyprland keybind example
+## Hyprland tray applet
+
+`sbctl-tray` displays a status icon in Waybar/SNI tray (left click opens `wofi` node switcher; right click opens start/stop/restart/update menu).
 
 ```ini
-bind = $mainMod, V, exec, ~/.local/bin/sbctl-wofi
+exec-once = ~/.local/bin/sbctl-tray
 ```

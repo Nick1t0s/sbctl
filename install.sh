@@ -5,9 +5,10 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user" "$HOME/.config/sbctl"
 
-chmod +x "$REPO_DIR/sbctl.py" "$REPO_DIR/sbctl-wofi"
+chmod +x "$REPO_DIR/sbctl.py" "$REPO_DIR/sbctl-wofi" "$REPO_DIR/sbctl-tray.py"
 ln -sf "$REPO_DIR/sbctl.py" "$HOME/.local/bin/sbctl"
 ln -sf "$REPO_DIR/sbctl-wofi" "$HOME/.local/bin/sbctl-wofi"
+ln -sf "$REPO_DIR/sbctl-tray.py" "$HOME/.local/bin/sbctl-tray"
 ln -sf "$REPO_DIR/systemd/sing-box.service" "$HOME/.config/systemd/user/sing-box.service"
 
 if ! command -v sing-box >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/sing-box" ]]; then
