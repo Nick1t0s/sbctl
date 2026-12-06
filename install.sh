@@ -10,6 +10,7 @@ ln -sf "$REPO_DIR/sbctl.py" "$HOME/.local/bin/sbctl"
 ln -sf "$REPO_DIR/sbctl-wofi" "$HOME/.local/bin/sbctl-wofi"
 ln -sf "$REPO_DIR/sbctl-tray.py" "$HOME/.local/bin/sbctl-tray"
 ln -sf "$REPO_DIR/systemd/sing-box.service" "$HOME/.config/systemd/user/sing-box.service"
+ln -sf "$REPO_DIR/systemd/sbctl-tray.service" "$HOME/.config/systemd/user/sbctl-tray.service"
 
 if ! command -v sing-box >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/sing-box" ]]; then
     echo "Installing latest sing-box to $HOME/.local/bin/sing-box..."
