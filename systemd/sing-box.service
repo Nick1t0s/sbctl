@@ -1,0 +1,13 @@
+[Unit]
+Description=sing-box proxy service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/sing-box run -c %h/.config/sbctl/config.json
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=default.target
