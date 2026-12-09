@@ -6,8 +6,11 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import copy
+import ipaddress
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -22,9 +25,47 @@ from typing import Any
 
 CONFIG_DIR = Path(os.environ.get("SBCTL_CONFIG_DIR", Path.home() / ".config" / "sbctl"))
 STATE_FILE = CONFIG_DIR / "state.json"
+ROUTES_FILE = CONFIG_DIR / "routes.json"
 SINGBOX_CONFIG = CONFIG_DIR / "config.json"
 SINGBOX_BIN = shutil.which("sing-box") or str(Path.home() / ".local" / "bin" / "sing-box")
 SERVICE_NAME = "sing-box.service"
+
+ROUTE_TARGETS = ("direct", "proxy", "block")
+ROUTE_KINDS = ("domains", "cidrs", "processes")
+LOG_LEVELS = ("trace", "debug", "info", "warn", "error")
+ROUTE_PRESETS: dict[str, dict[str, dict[str, list[str]]]] = {
+    "ru": {
+        "direct": {
+            "domains": [".ru", ".xn--p1ai", ".su"],
+        }
+    },
+    "vk": {
+        "direct": {
+            "domains": [
+                "vk.com",
+                "vk.me",
+                "vk.cc",
+                "userapi.com",
+                "vkuser.net",
+                "vkuservideo.net",
+                "vkuseraudio.net",
+                "vk-cdn.net",
+                "vk-portal.net",
+                "mycdn.me",
+                "mradx.net",
+            ],
+        }
+    },
+}
+
+DEFAULT_ROUTES_CONFIG: dict[str, Any] = {
+    "log_level": "info",
+    "sniff": True,
+    "route_default": "proxy",
+    "direct": {"domains": [], "cidrs": [], "processes": []},
+    "proxy": {"domains": [], "cidrs": [], "processes": []},
+    "block": {"domains": [], "cidrs": [], "processes": []},
+}
 
 DEFAULT_STATE: dict[str, Any] = {
     "subscriptions": [],
@@ -45,15 +86,77 @@ def b64_decode(data: str) -> str:
     return base64.b64decode(s).decode("utf-8", errors="replace")
 
 
+def ensure_routes(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Ensure routing config has valid log_level, sniff, route_default, and target buckets."""
+    if cfg.get("route_default") not in {"proxy", "direct"}:
+        cfg["route_default"] = "proxy"
+    if cfg.get("log_level") not in LOG_LEVELS:
+        cfg["log_level"] = "info"
+    if "sniff" not in cfg:
+        cfg["sniff"] = True
+    for target in ROUTE_TARGETS:
+        bucket = cfg.setdefault(target, {})
+        if not isinstance(bucket, dict):
+            bucket = {}
+            cfg[target] = bucket
+        for kind in ROUTE_KINDS:
+            if not isinstance(bucket.get(kind), list):
+                bucket[kind] = []
+    return cfg
+
+
+def load_routes() -> dict[str, Any]:
+    """Load editable routing config from routes.json (with defaults if absent)."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if not ROUTES_FILE.exists():
+        return copy.deepcopy(DEFAULT_ROUTES_CONFIG)
+    with ROUTES_FILE.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+    for k, v in DEFAULT_ROUTES_CONFIG.items():
+        if k not in data:
+            data[k] = copy.deepcopy(v)
+    return ensure_routes(data)
+
+
+def save_routes(routes_cfg: dict[str, Any]) -> None:
+    """Persist routing config atomically to routes.json."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_routes(routes_cfg)
+    tmp = ROUTES_FILE.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(routes_cfg, f, ensure_ascii=False, indent=2)
+    tmp.replace(ROUTES_FILE)
+
+
 def load_state() -> dict[str, Any]:
-    """Load persistent state from disk, filling defaults for missing keys."""
+    """Load persistent state from disk, migrating legacy inline routes to routes.json."""
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     if not STATE_FILE.exists():
-        return json.loads(json.dumps(DEFAULT_STATE))
-    with STATE_FILE.open("r", encoding="utf-8") as f:
-        data = json.load(f)
+        data = copy.deepcopy(DEFAULT_STATE)
+    else:
+        with STATE_FILE.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+
+    # Migrate inline routing fields from older state.json into standalone routes.json once.
+    legacy_keys = ("routes", "route_default", "log_level", "sniff")
+    if any(k in data for k in legacy_keys):
+        if not ROUTES_FILE.exists():
+            migrated = copy.deepcopy(DEFAULT_ROUTES_CONFIG)
+            for k in ("route_default", "log_level", "sniff"):
+                if k in data:
+                    migrated[k] = data[k]
+            if isinstance(data.get("routes"), dict):
+                for target in ROUTE_TARGETS:
+                    if isinstance(data["routes"].get(target), dict):
+                        migrated[target] = data["routes"][target]
+            save_routes(migrated)
+        for k in legacy_keys:
+            data.pop(k, None)
+        save_state(data)
+
     for k, v in DEFAULT_STATE.items():
-        data.setdefault(k, v)
+        if k not in data:
+            data[k] = copy.deepcopy(v)
     return data
 
 
@@ -358,11 +461,60 @@ def build_inbounds(state: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-def write_singbox_config(state: dict[str, Any]) -> None:
-    """Generate sing-box config.json from state and validate with `sing-box check`."""
+def _append_target_rules(rules: list[dict[str, Any]], bucket: dict[str, list[str]], outbound: str) -> None:
+    """Emit separate sing-box rules per match field so fields OR rather than AND."""
+    if bucket["domains"]:
+        rules.append({"domain_suffix": list(bucket["domains"]), "outbound": outbound})
+    if bucket["cidrs"]:
+        rules.append({"ip_cidr": list(bucket["cidrs"]), "outbound": outbound})
+    if bucket["processes"]:
+        rules.append({"process_name": list(bucket["processes"]), "outbound": outbound})
+
+
+def build_route_config(routes_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Build sing-box route configuration from routes.json."""
+    ensure_routes(routes_cfg)
+    route_default = routes_cfg["route_default"]
+
+    rules: list[dict[str, Any]] = []
+    if routes_cfg.get("sniff", True):
+        rules.append({"action": "sniff"})
+    rules.append({"ip_is_private": True, "outbound": "direct"})
+
+    _append_target_rules(rules, routes_cfg["block"], "block")
+    if route_default == "proxy":
+        # Explicit proxy overrides go before direct exceptions so e.g. site.ru can override .ru.
+        _append_target_rules(rules, routes_cfg["proxy"], "proxy")
+        _append_target_rules(rules, routes_cfg["direct"], "direct")
+    else:
+        _append_target_rules(rules, routes_cfg["direct"], "direct")
+        _append_target_rules(rules, routes_cfg["proxy"], "proxy")
+
+    return {
+        "auto_detect_interface": True,
+        "rules": rules,
+        "final": route_default,
+    }
+
+
+def validate_singbox_config(path: Path) -> None:
+    if Path(SINGBOX_BIN).exists():
+        res = subprocess.run([SINGBOX_BIN, "check", "-c", str(path)], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"sing-box config check failed:\n{res.stderr.strip()}")
+
+
+def write_singbox_config(state: dict[str, Any], routes_cfg: dict[str, Any] | None = None) -> None:
+    """Generate sing-box config.json from state and routes.json, validating with `sing-box check`."""
     nodes = deduplicate_tags(state.get("nodes", []))
     if not nodes:
         raise RuntimeError("No nodes configured. Add a subscription or node URI first.")
+
+    if routes_cfg is None:
+        routes_cfg = load_routes()
+    if not ROUTES_FILE.exists():
+        save_routes(routes_cfg)
+    ensure_routes(routes_cfg)
 
     tags = [n["tag"] for n in nodes]
     active = state.get("active_node")
@@ -371,7 +523,7 @@ def write_singbox_config(state: dict[str, Any]) -> None:
         state["active_node"] = active
 
     config: dict[str, Any] = {
-        "log": {"level": "info", "timestamp": True},
+        "log": {"level": routes_cfg["log_level"], "timestamp": True},
         "experimental": {
             "clash_api": {
                 "external_controller": f"127.0.0.1:{int(state.get('clash_api_port', 9090))}",
@@ -387,27 +539,67 @@ def write_singbox_config(state: dict[str, Any]) -> None:
             },
             *nodes,
             {"type": "direct", "tag": "direct"},
+            {"type": "block", "tag": "block"},
         ],
-        "route": {
-            "auto_detect_interface": True,
-            "rules": [
-                {"ip_is_private": True, "outbound": "direct"},
-            ],
-            "final": "proxy",
-        },
+        "route": build_route_config(routes_cfg),
     }
 
     tmp = SINGBOX_CONFIG.with_suffix(".tmp")
     with tmp.open("w", encoding="utf-8") as f:
         json.dump(config, f, ensure_ascii=False, indent=2)
 
-    if Path(SINGBOX_BIN).exists():
-        res = subprocess.run([SINGBOX_BIN, "check", "-c", str(tmp)], capture_output=True, text=True)
-        if res.returncode != 0:
-            tmp.unlink(missing_ok=True)
-            raise RuntimeError(f"sing-box config check failed:\n{res.stderr.strip()}")
+    try:
+        validate_singbox_config(tmp)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
     tmp.replace(SINGBOX_CONFIG)
+
+
+def update_active_node_in_config(state: dict[str, Any], tag: str) -> bool:
+    """Update only the active selector default in existing config.json without overwriting rules."""
+    if not SINGBOX_CONFIG.exists():
+        return False
+    try:
+        config = json.loads(SINGBOX_CONFIG.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+
+    updated = False
+    for out in config.get("outbounds", []):
+        if out.get("type") == "selector" and out.get("tag") == "proxy":
+            if tag not in out.get("outbounds", []):
+                return False
+            out["default"] = tag
+            updated = True
+            break
+    if not updated:
+        return False
+
+    tmp = SINGBOX_CONFIG.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False, indent=2)
+    try:
+        validate_singbox_config(tmp)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        return False
+    tmp.replace(SINGBOX_CONFIG)
+    return True
+
+
+def sync_config_if_stale(state: dict[str, Any]) -> None:
+    """Rebuild config.json if missing or if routes.json/state.json is newer than config.json."""
+    if not SINGBOX_CONFIG.exists():
+        write_singbox_config(state)
+        return
+    cfg_mtime = SINGBOX_CONFIG.stat().st_mtime
+    stale = any(p.exists() and p.stat().st_mtime > cfg_mtime for p in (ROUTES_FILE, STATE_FILE))
+    if stale:
+        write_singbox_config(state)
+    else:
+        validate_singbox_config(SINGBOX_CONFIG)
 
 
 def clash_api_request(state: dict[str, Any], method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 5.0) -> Any:
@@ -431,11 +623,29 @@ def is_service_active() -> bool:
     return service_cmd("is-active", SERVICE_NAME, check=False).returncode == 0
 
 
-def sync_and_restart(state: dict[str, Any]) -> None:
+def sync_and_restart(state: dict[str, Any], routes_cfg: dict[str, Any] | None = None) -> None:
     save_state(state)
-    write_singbox_config(state)
+    write_singbox_config(state, routes_cfg)
     if is_service_active():
         service_cmd("restart", SERVICE_NAME)
+
+
+def apply_routes_change(routes_cfg: dict[str, Any]) -> None:
+    """Save routes.json and regenerate/restart sing-box if nodes exist."""
+    save_routes(routes_cfg)
+    state = load_state()
+    if state.get("nodes"):
+        write_singbox_config(state, routes_cfg)
+        if is_service_active():
+            service_cmd("restart", SERVICE_NAME)
+
+
+def apply_state(state: dict[str, Any]) -> None:
+    """Persist state and regenerate/restart sing-box if nodes exist."""
+    if state.get("nodes"):
+        sync_and_restart(state)
+    else:
+        save_state(state)
 
 
 def resolve_node(state: dict[str, Any], target: str) -> str:
@@ -460,18 +670,17 @@ def resolve_node(state: dict[str, Any], target: str) -> str:
 
 
 def switch_node(state: dict[str, Any], tag: str) -> None:
+    """Switch active node via Clash API and update only the active selector in config.json."""
     state["active_node"] = tag
     save_state(state)
+    if not update_active_node_in_config(state, tag):
+        write_singbox_config(state)
     if is_service_active():
         try:
             clash_api_request(state, "PUT", "/proxies/proxy", {"name": tag})
-            write_singbox_config(state)
             return
         except Exception:
-            pass
-    write_singbox_config(state)
-    if is_service_active():
-        service_cmd("restart", SERVICE_NAME)
+            service_cmd("restart", SERVICE_NAME)
 
 
 def ping_node(state: dict[str, Any], node: dict[str, Any], via_api: bool) -> tuple[str, int | None, str | None]:
@@ -631,33 +840,364 @@ def cmd_inbound(args: argparse.Namespace) -> None:
         state["inbound_port"] = args.port
     if args.listen:
         state["inbound_listen"] = args.listen
-    if state.get("nodes"):
-        sync_and_restart(state)
-    else:
-        save_state(state)
+    apply_state(state)
     print(
         f"Default inbound set to: {state['inbound_mode']} "
         f"({state['inbound_listen']}:{state['inbound_port']})"
     )
 
 
+def normalize_domain(raw: str) -> str:
+    """Normalize URL, wildcard, or domain string into a sing-box domain_suffix."""
+    val = raw.strip().lower()
+    if "://" in val:
+        val = urllib.parse.urlparse(val).hostname or val
+    val = val.rstrip("/")
+    if val.startswith("*."):
+        rest = val[2:]
+        # Keep leading dot for bare TLD wildcards like *.ru -> .ru; strip for *.site.ru -> site.ru.
+        val = f".{rest}" if "." not in rest else rest
+    if not val:
+        raise ValueError(f"Invalid domain: {raw!r}")
+    return val
+
+
+def classify_route_value(raw: str, rule_type: str | None = None) -> tuple[str, str]:
+    """Classify a routing rule value into (kind, normalized_value)."""
+    val = raw.strip()
+    if not val:
+        raise ValueError("Empty route value.")
+    if rule_type == "process":
+        return "processes", val
+    if rule_type == "cidr":
+        return "cidrs", str(ipaddress.ip_network(val, strict=False))
+    if rule_type == "domain":
+        return "domains", normalize_domain(val)
+    try:
+        net = ipaddress.ip_network(val, strict=False)
+        return "cidrs", str(net)
+    except ValueError:
+        return "domains", normalize_domain(val)
+
+
+def print_routes(routes_cfg: dict[str, Any]) -> None:
+    ensure_routes(routes_cfg)
+    print(f"Routes file: {ROUTES_FILE}")
+    print(f"Sing-box config: {SINGBOX_CONFIG}")
+    print(f"Default route: {routes_cfg['route_default']} (final outbound)")
+    print(f"Sniff: {'on' if routes_cfg.get('sniff', True) else 'off'}")
+    print("Built-in: ip_is_private -> direct")
+    for target in ROUTE_TARGETS:
+        bucket = routes_cfg[target]
+        total = sum(len(bucket[k]) for k in ROUTE_KINDS)
+        print(f"\n[{target}] ({total})")
+        if not total:
+            print("  (empty)")
+            continue
+        for kind in ROUTE_KINDS:
+            if bucket[kind]:
+                print(f"  {kind}: {', '.join(bucket[kind])}")
+
+
+def add_route_values(routes_cfg: dict[str, Any], target: str, values: list[str], rule_type: str | None = None) -> list[str]:
+    ensure_routes(routes_cfg)
+    bucket = routes_cfg[target]
+    added: list[str] = []
+    for raw in values:
+        kind, normalized = classify_route_value(raw, rule_type)
+        if normalized not in bucket[kind]:
+            bucket[kind].append(normalized)
+            added.append(f"{kind[:-1]}:{normalized}")
+    return added
+
+
+def cmd_route_list(args: argparse.Namespace) -> None:
+    load_state()
+    print_routes(load_routes())
+
+
+def cmd_route_default(args: argparse.Namespace) -> None:
+    load_state()
+    routes_cfg = load_routes()
+    if not args.target:
+        print(f"Default route: {routes_cfg['route_default']}")
+        return
+    routes_cfg["route_default"] = args.target
+    apply_routes_change(routes_cfg)
+    print(f"Default route set to: {args.target}")
+
+
+def cmd_route_sniff(args: argparse.Namespace) -> None:
+    load_state()
+    routes_cfg = load_routes()
+    if not args.mode:
+        print(f"Sniff: {'on' if routes_cfg.get('sniff', True) else 'off'}")
+        return
+    routes_cfg["sniff"] = args.mode == "on"
+    apply_routes_change(routes_cfg)
+    print(f"Sniff set to: {args.mode}")
+
+
+def cmd_route_add(args: argparse.Namespace) -> None:
+    load_state()
+    routes_cfg = load_routes()
+    added = add_route_values(routes_cfg, args.target, args.values, getattr(args, "type", None))
+    apply_routes_change(routes_cfg)
+    if added:
+        print(f"Added to [{args.target}]: {', '.join(added)}")
+    else:
+        print(f"No new entries added to [{args.target}] (already present).")
+
+
+def cmd_route_rm(args: argparse.Namespace) -> None:
+    load_state()
+    routes_cfg = load_routes()
+    targets = [args.from_target] if args.from_target else list(ROUTE_TARGETS)
+    removed: list[str] = []
+
+    for raw in args.values:
+        candidates = {raw.strip(), raw.strip().lower()}
+        try:
+            candidates.add(normalize_domain(raw))
+        except ValueError:
+            pass
+        try:
+            candidates.add(str(ipaddress.ip_network(raw.strip(), strict=False)))
+        except ValueError:
+            pass
+
+        for target in targets:
+            bucket = routes_cfg[target]
+            for kind in ROUTE_KINDS:
+                kept = [item for item in bucket[kind] if item not in candidates]
+                if len(kept) != len(bucket[kind]):
+                    removed.extend(f"{target}:{item}" for item in bucket[kind] if item in candidates)
+                    bucket[kind] = kept
+
+    if not removed:
+        raise RuntimeError("No matching route entries found.")
+    apply_routes_change(routes_cfg)
+    print(f"Removed: {', '.join(removed)}")
+
+
+def cmd_route_clear(args: argparse.Namespace) -> None:
+    load_state()
+    routes_cfg = load_routes()
+    targets = [args.target] if args.target else list(ROUTE_TARGETS)
+    for target in targets:
+        routes_cfg[target] = {kind: [] for kind in ROUTE_KINDS}
+    apply_routes_change(routes_cfg)
+    print(f"Cleared routes: {', '.join(targets)}")
+
+
+def cmd_route_preset(args: argparse.Namespace) -> None:
+    load_state()
+    routes_cfg = load_routes()
+    preset = ROUTE_PRESETS[args.name]
+    added: list[str] = []
+    for target, kinds in preset.items():
+        for kind, items in kinds.items():
+            for item in items:
+                if item not in routes_cfg[target][kind]:
+                    routes_cfg[target][kind].append(item)
+                    added.append(f"{target}:{item}")
+    apply_routes_change(routes_cfg)
+    print(f"Applied preset '{args.name}': {', '.join(added) if added else 'already present'}")
+
+
+def cmd_route_sync(args: argparse.Namespace) -> None:
+    state = load_state()
+    routes_cfg = load_routes()
+    save_routes(routes_cfg)
+    write_singbox_config(state, routes_cfg)
+    if is_service_active():
+        service_cmd("restart", SERVICE_NAME)
+    print(f"Synced {ROUTES_FILE} -> {SINGBOX_CONFIG}")
+
+
+def cmd_route_edit(args: argparse.Namespace) -> None:
+    load_state()
+    routes_cfg = load_routes()
+    if not ROUTES_FILE.exists():
+        save_routes(routes_cfg)
+    editor = os.environ.get("EDITOR") or shutil.which("nano") or shutil.which("vim") or "vi"
+    res = subprocess.run([editor, str(ROUTES_FILE)])
+    if res.returncode != 0:
+        sys.exit(res.returncode)
+    updated = load_routes()
+    apply_routes_change(updated)
+    print(f"Applied {ROUTES_FILE}")
+
+
+def cmd_loglevel(args: argparse.Namespace) -> None:
+    load_state()
+    routes_cfg = load_routes()
+    if not args.level:
+        print(f"Log level: {routes_cfg['log_level']}")
+        return
+    routes_cfg["log_level"] = args.level
+    apply_routes_change(routes_cfg)
+    print(f"Log level set to: {args.level}")
+
+
+def format_bytes(num: int) -> str:
+    val = float(num)
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024.0 or unit == "GB":
+            return f"{val:.0f}{unit}" if unit == "B" else f"{val:.1f}{unit}"
+        val /= 1024.0
+    return f"{num}B"
+
+
+def match_connection_filter(conn: dict[str, Any], mode_filter: str | None, pattern: re.Pattern[str] | None) -> bool:
+    chains = conn.get("chains") or []
+    is_direct = bool(chains) and chains[0] == "direct"
+    is_block = bool(chains) and chains[0] == "block"
+    if mode_filter == "direct" and not is_direct:
+        return False
+    if mode_filter == "proxy" and (is_direct or is_block or not chains):
+        return False
+    if pattern is not None:
+        meta = conn.get("metadata") or {}
+        haystack = " ".join([
+            str(meta.get("host") or ""),
+            str(meta.get("destinationIP") or ""),
+            str(meta.get("processPath") or ""),
+            " -> ".join(chains),
+            str(conn.get("rule") or ""),
+        ])
+        if not pattern.search(haystack):
+            return False
+    return True
+
+
+def render_connections(data: dict[str, Any], mode_filter: str | None, pattern: re.Pattern[str] | None) -> str:
+    conns = [c for c in (data.get("connections") or []) if match_connection_filter(c, mode_filter, pattern)]
+    lines = [
+        f"Active connections: {len(conns)} "
+        f"(total up {format_bytes(int(data.get('uploadTotal', 0)))}, "
+        f"down {format_bytes(int(data.get('downloadTotal', 0)))})"
+    ]
+    if not conns:
+        lines.append("(no matching active connections)")
+        return "\n".join(lines)
+
+    header = f"{'DEST':38} {'OUTBOUND':24} {'UP/DOWN':15} {'PROC':14} RULE"
+    lines.append(header)
+    lines.append("-" * len(header))
+    for c in conns:
+        meta = c.get("metadata") or {}
+        host = meta.get("host") or meta.get("destinationIP") or "?"
+        port = meta.get("destinationPort") or ""
+        dest = f"{host}:{port}" if port else host
+        if len(dest) > 38:
+            dest = dest[:35] + "..."
+        outbound = " -> ".join(c.get("chains") or ["?"])
+        if len(outbound) > 24:
+            outbound = outbound[:21] + "..."
+        traffic = f"{format_bytes(int(c.get('upload', 0)))}/{format_bytes(int(c.get('download', 0)))}"
+        proc_path = meta.get("processPath") or ""
+        proc = Path(proc_path).name if proc_path else "-"
+        if len(proc) > 14:
+            proc = proc[:11] + "..."
+        rule = c.get("rule") or "final"
+        lines.append(f"{dest:38} {outbound:24} {traffic:15} {proc:14} {rule}")
+    return "\n".join(lines)
+
+
+def cmd_connections(args: argparse.Namespace) -> None:
+    state = load_state()
+    if not is_service_active():
+        raise RuntimeError(f"{SERVICE_NAME} is not active. Start it with: sbctl start")
+
+    mode_filter = "direct" if args.direct else ("proxy" if args.proxy else None)
+    pattern = re.compile(args.grep, re.IGNORECASE) if args.grep else None
+
+    if args.json:
+        data = clash_api_request(state, "GET", "/connections")
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+
+    try:
+        while True:
+            data = clash_api_request(state, "GET", "/connections")
+            if args.watch:
+                print("\033[2J\033[H", end="")
+            print(render_connections(data or {}, mode_filter, pattern))
+            if not args.watch:
+                break
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        pass
+
+
+def line_matches_log_filter(line: str, mode_filter: str | None, pattern: re.Pattern[str] | None) -> bool:
+    if mode_filter == "direct":
+        if "outbound/direct[" not in line and "=> route(direct)" not in line:
+            return False
+    elif mode_filter == "proxy":
+        is_proxy_out = (
+            "outbound/" in line
+            and "outbound/direct[" not in line
+            and "outbound/block[" not in line
+        )
+        if not is_proxy_out and "=> route(proxy)" not in line:
+            return False
+    if pattern is not None and not pattern.search(line):
+        return False
+    return True
+
+
+def cmd_logs(args: argparse.Namespace) -> None:
+    cmd = ["journalctl", "--user", "-u", SERVICE_NAME, "-n", str(args.lines)]
+    if args.follow:
+        cmd.append("-f")
+    else:
+        cmd.append("--no-pager")
+
+    mode_filter = "direct" if args.direct else ("proxy" if args.proxy else None)
+    pattern = re.compile(args.grep, re.IGNORECASE) if args.grep else None
+
+    if mode_filter is None and pattern is None:
+        subprocess.run(cmd)
+        return
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if line_matches_log_filter(line, mode_filter, pattern):
+                sys.stdout.write(line)
+                sys.stdout.flush()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        proc.terminate()
+        proc.wait()
+
+
 def cmd_status(args: argparse.Namespace) -> None:
     state = load_state()
+    routes_cfg = load_routes()
     active = is_service_active()
     print(f"Service ({SERVICE_NAME}): {'active' if active else 'inactive'}")
     print(f"Active node: {state.get('active_node') or 'none'}")
     print(f"Inbound: {state['inbound_mode']} ({state['inbound_listen']}:{state['inbound_port']})")
+    print(f"Log level: {routes_cfg['log_level']}, sniff: {'on' if routes_cfg.get('sniff', True) else 'off'}")
+    counts = {t: sum(len(routes_cfg[t][k]) for k in ROUTE_KINDS) for t in ROUTE_TARGETS}
+    print(
+        f"Route default: {routes_cfg['route_default']} "
+        f"(direct: {counts['direct']}, proxy: {counts['proxy']}, block: {counts['block']})"
+    )
+    print(f"Config files: {ROUTES_FILE}, {SINGBOX_CONFIG}")
     print(f"Total nodes: {len(state.get('nodes', []))}, subscriptions: {len(state.get('subscriptions', []))}")
 
 
 def cmd_service(args: argparse.Namespace) -> None:
     action = args.action
-    if action == "logs":
-        subprocess.run(["journalctl", "--user", "-u", SERVICE_NAME, "-n", "50", "--no-pager"])
-        return
     if action in {"start", "restart"}:
         state = load_state()
-        write_singbox_config(state)
+        sync_config_if_stale(state)
     res = service_cmd(action, SERVICE_NAME, check=False)
     if res.stdout:
         print(res.stdout.strip())
@@ -737,12 +1277,80 @@ def build_parser() -> argparse.ArgumentParser:
     inb.add_argument("--listen", help="Listen address (default: 127.0.0.1)")
     inb.set_defaults(func=cmd_inbound)
 
+    rt = sub.add_parser("route", aliases=["r"], help="Manage split-tunneling routes")
+    rt.set_defaults(func=cmd_route_list)
+    rt_sub = rt.add_subparsers(dest="route_cmd")
+
+    rt_sub.add_parser("list", aliases=["ls"], help="Show routing mode and rules").set_defaults(func=cmd_route_list)
+
+    rt_def = rt_sub.add_parser("default", help="View or set default outbound (final)")
+    rt_def.add_argument("target", nargs="?", choices=["proxy", "direct"], help="Default outbound")
+    rt_def.set_defaults(func=cmd_route_default)
+
+    rt_sn = rt_sub.add_parser("sniff", help="Toggle protocol sniffing for domain logging/routing")
+    rt_sn.add_argument("mode", nargs="?", choices=["on", "off"], help="on or off")
+    rt_sn.set_defaults(func=cmd_route_sniff)
+
+    rt_add = rt_sub.add_parser("add", help="Add routing rule(s)")
+    rt_add.add_argument("target", choices=ROUTE_TARGETS, help="Target outbound")
+    rt_add.add_argument("values", nargs="+", help="Domain/suffix, IP/CIDR, or process name")
+    rt_add.add_argument("--type", choices=["domain", "cidr", "process"], help="Force rule type")
+    rt_add.set_defaults(func=cmd_route_add)
+
+    for target_name, aliases, help_text in (
+        ("direct", ["bypass"], "Route domains/CIDRs/processes directly (bypass proxy)"),
+        ("proxy", [], "Force domains/CIDRs/processes through proxy"),
+        ("block", [], "Block domains/CIDRs/processes"),
+    ):
+        rp = rt_sub.add_parser(target_name, aliases=aliases, help=help_text)
+        rp.add_argument("values", nargs="+", help="Domain/suffix, IP/CIDR, or process name")
+        rp.add_argument("--type", choices=["domain", "cidr", "process"], help="Force rule type")
+        rp.set_defaults(func=cmd_route_add, target=target_name)
+
+    rt_rm = rt_sub.add_parser("rm", help="Remove routing rule(s)")
+    rt_rm.add_argument("values", nargs="+", help="Domain/suffix, IP/CIDR, or process name")
+    rt_rm.add_argument("--from", dest="from_target", choices=ROUTE_TARGETS, help="Remove only from this target")
+    rt_rm.set_defaults(func=cmd_route_rm)
+
+    rt_clr = rt_sub.add_parser("clear", help="Clear routing rules")
+    rt_clr.add_argument("target", nargs="?", choices=ROUTE_TARGETS, help="Target to clear (default: all)")
+    rt_clr.set_defaults(func=cmd_route_clear)
+
+    rt_pre = rt_sub.add_parser("preset", help="Apply built-in routing preset")
+    rt_pre.add_argument("name", choices=sorted(ROUTE_PRESETS.keys()), help="Preset name")
+    rt_pre.set_defaults(func=cmd_route_preset)
+
+    rt_sub.add_parser("sync", help="Regenerate sing-box config.json from routes.json").set_defaults(func=cmd_route_sync)
+    rt_sub.add_parser("edit", help="Edit routes.json in $EDITOR and apply").set_defaults(func=cmd_route_edit)
+
+    ll = sub.add_parser("loglevel", aliases=["log-level"], help="View or set sing-box log level")
+    ll.add_argument("level", nargs="?", choices=LOG_LEVELS, help="Log level")
+    ll.set_defaults(func=cmd_loglevel)
+
+    conn_p = sub.add_parser("connections", aliases=["conn", "conns", "top"], help="Show active connections via Clash API")
+    conn_p.add_argument("-w", "--watch", action="store_true", help="Refresh every second")
+    conn_p.add_argument("--json", action="store_true", help="Print raw Clash API JSON")
+    conn_mode = conn_p.add_mutually_exclusive_group()
+    conn_mode.add_argument("--direct", action="store_true", help="Show only direct connections")
+    conn_mode.add_argument("--proxy", action="store_true", help="Show only proxy connections")
+    conn_p.add_argument("-g", "--grep", help="Filter by host, IP, process, or rule (regex)")
+    conn_p.set_defaults(func=cmd_connections)
+
     sub.add_parser("status", help="Show service and proxy status").set_defaults(func=cmd_status)
     sub.add_parser("wofi", help="Switch node via wofi").set_defaults(func=cmd_wofi)
 
-    for act in ("start", "stop", "restart", "logs"):
+    for act in ("start", "stop", "restart"):
         sp = sub.add_parser(act, help=f"{act} sing-box systemd service")
         sp.set_defaults(func=cmd_service, action=act)
+
+    logs_p = sub.add_parser("logs", help="View or follow sing-box service logs")
+    logs_p.add_argument("-n", "--lines", type=int, default=50, help="Number of lines (default: 50)")
+    logs_p.add_argument("-f", "--follow", action="store_true", help="Follow log output")
+    logs_mode = logs_p.add_mutually_exclusive_group()
+    logs_mode.add_argument("--direct", action="store_true", help="Show only direct connections")
+    logs_mode.add_argument("--proxy", action="store_true", help="Show only proxy connections")
+    logs_p.add_argument("-g", "--grep", help="Filter lines by pattern (regex)")
+    logs_p.set_defaults(func=cmd_logs)
 
     return p
 
